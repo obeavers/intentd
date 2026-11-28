@@ -9,6 +9,7 @@ use std::{
 use std::os::unix::fs::MetadataExt as _;
 
 use intent_core::Result;
+use serde::{Deserialize, Serialize};
 
 use super::association::invalid;
 
@@ -26,8 +27,11 @@ pub(crate) struct FileGuard {
     identity: Identity,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Identity {
+/// A guard's pinned filesystem identity, carried across the tracer's process
+/// restart so the reopened generation refuses a replaced path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Identity {
     device: u64,
     inode: u64,
 }
@@ -87,6 +91,21 @@ impl DirectoryGuard {
             guard.validate()?;
             Ok(guard)
         }
+    }
+
+    /// Reopen a directory a previous tracer process owned.
+    pub(crate) fn open_pinned(path: &Path, expected: Identity) -> Result<Self> {
+        let guard = Self::open(path)?;
+        if guard.identity != expected {
+            return Err(invalid(
+                "owned tracer directory was replaced across the restart",
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn identity(&self) -> Identity {
+        self.identity
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -180,6 +199,38 @@ impl DirectoryGuard {
             self.validate()
         }
     }
+
+    /// Read a file this directory retains, without following a symlink.
+    pub(crate) fn read_owned(&self, name: &str) -> Result<Vec<u8>> {
+        self.validate()?;
+        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+            return Err(invalid("invalid retained filename"));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            return Err(invalid("pinned tracer reads require Unix"));
+        }
+        #[cfg(unix)]
+        {
+            use nix::{
+                fcntl::{openat, OFlag},
+                sys::stat::Mode,
+            };
+            use std::io::Read as _;
+            let fd = openat(
+                &self.file,
+                name,
+                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(fs_error)?;
+            let mut bytes = Vec::new();
+            File::from(fd).read_to_end(&mut bytes).map_err(fs_error)?;
+            self.validate()?;
+            Ok(bytes)
+        }
+    }
 }
 
 impl FileGuard {
@@ -215,6 +266,21 @@ impl FileGuard {
             guard.validate()?;
             Ok(guard)
         }
+    }
+
+    /// Reopen the database file a previous tracer process owned.
+    pub(crate) fn open_pinned(path: &Path, expected: Identity) -> Result<Self> {
+        let guard = Self::open(path)?;
+        if guard.identity != expected {
+            return Err(invalid(
+                "owned tracer database was replaced across the restart",
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn identity(&self) -> Identity {
+        self.identity
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

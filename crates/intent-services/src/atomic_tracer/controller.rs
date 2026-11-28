@@ -6,12 +6,14 @@ use std::{
 
 use intent_atomic_proto::knowledge::DerivedReceipt;
 use intent_core::{BoxFuture, Error, Result};
+use serde::{Deserialize, Serialize};
 
 use super::{
     associate,
     association::{invalid, validate_preparation, validate_query},
     digest,
     fixture::{execute_test, io_error},
+    owned_directory::Identity,
     ExecutionCounts, Fixture, GitSourceIdentity, QueryObservation, RecordedRun,
     RetainedAssociation, TaskQueryAssociation, TaskSpec, TracerOutcome, TracerReport, SOURCE_PATH,
 };
@@ -50,8 +52,19 @@ pub trait TracerDriver: Send {
         &'a mut self,
         association: &'a TaskQueryAssociation,
     ) -> BoxFuture<'a, Result<RetainedAssociation>>;
-    /// Stop and recreate both Services and host, keeping their fixture data.
-    fn restart(&mut self) -> BoxFuture<'_, Result<()>>;
+    /// Stop Services and the host, keeping their fixture data. The caller then
+    /// exits this process before another one calls [`Self::reopen`].
+    fn stop(&mut self) -> BoxFuture<'_, Result<()>>;
+    /// Recreate Services and the host from the retained fixture data.
+    fn reopen(&mut self) -> BoxFuture<'_, Result<()>>;
+    /// Owned-path identities and run ids the reopened process needs.
+    /// # Errors
+    /// Refuses a first generation that retained no complete run identity.
+    fn handoff(&self) -> Result<serde_json::Value>;
+    /// Adopt a previous process's [`Self::handoff`] before [`Self::reopen`].
+    /// # Errors
+    /// Refuses a malformed handoff or a replaced owned path.
+    fn resume(&mut self, handoff: serde_json::Value) -> Result<()>;
     fn retained_run<'a>(
         &'a mut self,
         original: &'a RecordedRun,
@@ -86,19 +99,99 @@ impl TracerOptions {
     }
 }
 
-/// Execute one real scenario and save honest success/failure evidence.
+/// Retained by the first generation's process for the reopened one.
+const HANDOFF: &str = "restart-handoff.json";
+
+/// What the first generation's process leaves for the second.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Handoff {
+    output: Identity,
+    report: TracerReport,
+    first: FirstGeneration,
+    driver: serde_json::Value,
+}
+
+/// How the first generation ended.
+pub enum FirstGenerationOutcome {
+    /// Services and the host stopped and the handoff is retained: run
+    /// [`run_second_generation`] in a new process.
+    Restart,
+    /// The scenario ended early; its final report is already written.
+    Finished(Box<TracerReport>),
+}
+
+/// Run the first Services generation, from the fixture through sentinel
+/// exclusion, then stop it and retain the handoff.
 ///
-/// A scenario failure is returned as a Failed report so the developer still
-/// gets report.json/report.md. Callers must exit nonzero for Failed outcomes.
+/// The restart is a process restart, as the daemon's is: the caller exits this
+/// process before [`run_second_generation`] reopens the retained data. An
+/// in-process reopen cannot qualify, because Services state created during a
+/// provider turn keeps the exclusive database lease until the process exits.
 /// # Errors
-/// Refuses unsafe output reuse or an inability to retain the report itself.
-pub async fn run_and_write_report(
+/// Refuses unsafe output reuse or an inability to retain the report or handoff.
+pub async fn run_first_generation(
+    driver: &mut impl TracerDriver,
+    options: &TracerOptions,
+) -> Result<FirstGenerationOutcome> {
+    let output = Arc::new(super::DirectoryGuard::create(&options.directory)?);
+    let mut report = TracerReport::default();
+    let result = match execute_first(driver, options, &output, &mut report).await {
+        Ok(first) => match driver.stop().await {
+            Ok(()) => {
+                let handoff = Handoff {
+                    output: output.identity(),
+                    report,
+                    first,
+                    driver: driver.handoff()?,
+                };
+                let bytes = serde_json::to_vec(&handoff)
+                    .map_err(|error| Error::Internal(format!("encode tracer handoff: {error}")))?;
+                output.write_new(HANDOFF, &bytes)?;
+                return Ok(FirstGenerationOutcome::Restart);
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    finish(driver, &output, report, result)
+        .await
+        .map(|report| FirstGenerationOutcome::Finished(Box::new(report)))
+}
+
+/// Reopen the first generation's retained data in this new process, verify
+/// durable reopen and idempotent preparation, and write the final report.
+/// # Errors
+/// Refuses a missing, replaced or unreadable handoff, or an inability to
+/// retain the report itself.
+pub async fn run_second_generation(
     driver: &mut impl TracerDriver,
     options: &TracerOptions,
 ) -> Result<TracerReport> {
-    let output = Arc::new(super::DirectoryGuard::create(&options.directory)?);
-    let mut report = TracerReport::default();
-    match execute(driver, options, &output, &mut report).await {
+    let output = Arc::new(super::DirectoryGuard::open(&options.directory)?);
+    let handoff: Handoff = serde_json::from_slice(&output.read_owned(HANDOFF)?)
+        .map_err(|error| Error::Internal(format!("decode tracer handoff: {error}")))?;
+    if handoff.output != output.identity() {
+        return Err(invalid(
+            "tracer output directory was replaced across the restart",
+        ));
+    }
+    let mut report = handoff.report;
+    let result = match driver.resume(handoff.driver) {
+        Ok(()) => execute_second(driver, handoff.first, &mut report).await,
+        Err(error) => Err(error),
+    };
+    finish(driver, &output, report, result).await
+}
+
+/// Settle the driver and write the final report for `result`.
+async fn finish(
+    driver: &mut impl TracerDriver,
+    output: &super::DirectoryGuard,
+    mut report: TracerReport,
+    result: Result<()>,
+) -> Result<TracerReport> {
+    match result {
         Ok(()) => report.outcome = TracerOutcome::Passed,
         Err(error) => report.error = Some(error.to_string()),
     }
@@ -116,12 +209,25 @@ pub async fn run_and_write_report(
     Ok(report)
 }
 
-async fn execute(
+/// Evidence the first generation hands to the reopened one.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FirstGeneration {
+    run: RecordedRun,
+    counts: ExecutionCounts,
+    prepared: DerivedReceipt,
+    association: TaskQueryAssociation,
+    bytes: Vec<u8>,
+    retained: RetainedAssociation,
+    sentinel: String,
+}
+
+async fn execute_first(
     driver: &mut impl TracerDriver,
     options: &TracerOptions,
     output: &Arc<super::DirectoryGuard>,
     report: &mut TracerReport,
-) -> Result<()> {
+) -> Result<FirstGeneration> {
     let fixture = Fixture::create_owned(&options.directory.join("fixture"), Arc::clone(output))?;
     let initial = driver.prepare_fixture(&fixture).await?;
     initial.validate()?;
@@ -237,7 +343,32 @@ async fn execute(
         "A working-file-only sentinel was absent from the exact recorded query.",
     );
 
-    driver.restart().await?;
+    Ok(FirstGeneration {
+        run,
+        counts,
+        prepared,
+        association,
+        bytes,
+        retained,
+        sentinel,
+    })
+}
+
+async fn execute_second(
+    driver: &mut impl TracerDriver,
+    first: FirstGeneration,
+    report: &mut TracerReport,
+) -> Result<()> {
+    let FirstGeneration {
+        run,
+        counts,
+        prepared,
+        association,
+        bytes,
+        retained,
+        sentinel,
+    } = first;
+    driver.reopen().await?;
     if driver.execution_counts().await? != counts || driver.retained_run(&run).await? != run {
         return Err(invalid(
             "restart changed original lineage or created an agent run/contribution",

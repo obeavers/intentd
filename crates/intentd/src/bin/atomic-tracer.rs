@@ -17,9 +17,15 @@ mod supported {
     use std::{path::PathBuf, process::ExitCode, time::Duration};
 
     use intent_services::{
-        atomic_tracer::{run_and_write_report, TracerOptions, TracerOutcome},
+        atomic_tracer::{
+            run_first_generation, run_second_generation, FirstGenerationOutcome, TracerOptions,
+            TracerOutcome, TracerReport,
+        },
         atomic_tracer_runtime::{ServicesTracerConfig, ServicesTracerDriver},
     };
+
+    /// Hidden flag selecting the first Services generation's child process.
+    const FIRST_GENERATION: &str = "--first-generation";
 
     const HELP: &str = "Usage: atomic-tracer --directory <new-run-directory> --host <pinned-host-binary> --provider <configured-provider> [--model <model>] [--timeout-seconds <seconds>] [--node <node-binary>]\n\nRuns one Git-authoritative task against an isolated daemon database and fixture.\nUses a real configured provider and real Atomic host; setup failures do not count as a pass.\nThe fixed test and report are retained under --directory. Existing scenarios are refused.\nDefaults: --timeout-seconds 300, --node node.\n";
 
@@ -33,7 +39,9 @@ mod supported {
     }
 
     fn parse() -> Result<Option<Arguments>, String> {
-        let mut args = std::env::args_os().skip(1);
+        let mut args = std::env::args_os()
+            .skip(1)
+            .filter(|argument| argument != FIRST_GENERATION);
         let mut directory = None;
         let mut host = None;
         let mut provider = None;
@@ -157,6 +165,22 @@ mod supported {
                 return ExitCode::from(2);
             }
         };
+        let first_generation = std::env::args_os().any(|argument| argument == FIRST_GENERATION);
+        let mut driver = match ServicesTracerDriver::new(ServicesTracerConfig {
+            directory: args.directory.clone(),
+            host_binary: args.host,
+            provider: args.provider,
+            model: args.model,
+            timeout: args.timeout,
+        }) {
+            Ok(driver) => driver.with_composer(intent_app::compose),
+            Err(error) => {
+                eprintln!("Tracer setup failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut options = TracerOptions::new(args.directory.clone());
+        options.node_binary = args.node;
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -167,40 +191,61 @@ mod supported {
                 return ExitCode::FAILURE;
             }
         };
-        runtime.block_on(async move {
-            let mut driver = match ServicesTracerDriver::new(ServicesTracerConfig {
-                directory: args.directory.clone(),
-                host_binary: args.host,
-                provider: args.provider,
-                model: args.model,
-                timeout: args.timeout,
-            }) {
-                Ok(driver) => driver.with_composer(intent_app::compose),
-                Err(error) => {
-                    eprintln!("Tracer setup failed: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut options = TracerOptions::new(args.directory.clone());
-            options.node_binary = args.node;
-            match run_and_write_report(&mut driver, &options).await {
-                Ok(report) => {
-                    println!("Report: {}", args.directory.join("report.md").display());
-                    if report.outcome == TracerOutcome::Passed {
-                        ExitCode::SUCCESS
-                    } else {
-                        eprintln!(
-                            "Tracer failed: {}",
-                            report.error.as_deref().unwrap_or("see retained report")
-                        );
-                        ExitCode::FAILURE
-                    }
-                }
+        if first_generation {
+            // The child's exit is the restart: it releases every Services owner.
+            return match runtime.block_on(run_first_generation(&mut driver, &options)) {
+                Ok(FirstGenerationOutcome::Restart) => ExitCode::SUCCESS,
+                Ok(FirstGenerationOutcome::Finished(report)) => outcome(&args.directory, &report),
                 Err(error) => {
                     eprintln!("Tracer refused or could not retain its report: {error}");
                     ExitCode::FAILURE
                 }
+            };
+        }
+        // Run the first generation in a child process so the restart below is a
+        // real process restart, as the daemon's is; this process opens nothing
+        // until that child has exited.
+        let child = std::env::current_exe().and_then(|executable| {
+            std::process::Command::new(executable)
+                .args(std::env::args_os().skip(1))
+                .arg(FIRST_GENERATION)
+                .status()
+        });
+        match child {
+            Ok(status) if status.success() => {}
+            Ok(_) if args.directory.join("report.md").exists() => {
+                println!("Report: {}", args.directory.join("report.md").display());
+                eprintln!("Tracer failed before restart; see the retained report.");
+                return ExitCode::FAILURE;
             }
-        })
+            Ok(status) => {
+                eprintln!("Tracer first generation exited without a report: {status}");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("Cannot run the tracer first generation: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        match runtime.block_on(run_second_generation(&mut driver, &options)) {
+            Ok(report) => outcome(&args.directory, &report),
+            Err(error) => {
+                eprintln!("Tracer refused or could not retain its report: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    fn outcome(directory: &std::path::Path, report: &TracerReport) -> ExitCode {
+        println!("Report: {}", directory.join("report.md").display());
+        if report.outcome == TracerOutcome::Passed {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!(
+                "Tracer failed: {}",
+                report.error.as_deref().unwrap_or("see retained report")
+            );
+            ExitCode::FAILURE
+        }
     }
 }

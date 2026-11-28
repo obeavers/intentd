@@ -215,6 +215,17 @@ pub(crate) fn validate_preparation(
     Ok(())
 }
 
+/// The visibility a tracer query must report: the host binds each query's
+/// visibility to its exact path scope, as SHA-256 hex of the JSON pair
+/// `(prepared visibility, allowed paths)`. Tracer queries are scoped to
+/// exactly [`SOURCE_PATH`], so equality with the unscoped preparation digest
+/// can never hold.
+pub(crate) fn scoped_query_visibility(prepared_visibility: &str) -> Result<String> {
+    let scope = serde_json::to_vec(&(prepared_visibility, [SOURCE_PATH]))
+        .map_err(|error| Error::Internal(format!("encode query visibility scope: {error}")))?;
+    Ok(digest(&scope).as_str().to_owned())
+}
+
 pub(crate) fn validate_query(
     source: &GitSourceIdentity,
     prepared: &DerivedReceipt,
@@ -240,7 +251,7 @@ pub(crate) fn validate_query(
         || basis.stale
         || !basis.coverage.complete
         || !basis.truncation.is_empty()
-        || basis.visibility_digest != prepared.visibility_digest
+        || basis.visibility_digest != scoped_query_visibility(&prepared.visibility_digest)?
         || basis.ignore_policy_digest != prepared.ignore_policy_digest
         || basis.query_version == 0
         || basis.ontology_version.is_empty()

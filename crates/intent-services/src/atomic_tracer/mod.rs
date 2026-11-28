@@ -11,13 +11,16 @@ mod owned_directory;
 mod report;
 
 pub(crate) use association::digest;
-pub(crate) use owned_directory::{DirectoryGuard, FileGuard};
+pub(crate) use owned_directory::{DirectoryGuard, FileGuard, Identity};
 
 pub use association::{
     associate, ConfirmedTaskSource, ExecutionCounts, GitSourceIdentity, ProviderExecution,
     QueryObservation, RecordedRun, RetainedAssociation, TaskQueryAssociation, TestObservation,
 };
-pub use controller::{run_and_write_report, TracerDriver, TracerOptions};
+pub use controller::{
+    run_first_generation, run_second_generation, FirstGenerationOutcome, TracerDriver,
+    TracerOptions,
+};
 pub use fixture::{Fixture, TaskSpec, FIXED_TEST_PATH, SOURCE_PATH};
 pub use report::{PhaseObservation, TracerOutcome, TracerReport};
 

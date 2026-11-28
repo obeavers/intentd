@@ -16,7 +16,7 @@ use intent_core::{
 
 use super::{
     associate,
-    association::{digest, log_digest},
+    association::{digest, log_digest, scoped_query_visibility},
     fixture::{execute_test, FIXED_TEST, INITIAL_SOURCE, PACKAGE},
     ConfirmedTaskSource, Fixture, GitSourceIdentity, ProviderExecution, QueryObservation,
     RecordedRun, TaskQueryAssociation, TestObservation, TracerOutcome, TracerReport,
@@ -136,7 +136,7 @@ fn association() -> TaskQueryAssociation {
         projector_watermark: None,
         query_version: 1,
         ontology_version: "recorded-code-v1".into(),
-        visibility_digest: "visibility".into(),
+        visibility_digest: scoped_query_visibility("visibility").unwrap(),
         ignore_policy_digest: "ignore".into(),
         stale: false,
         coverage: QueryCoverage {

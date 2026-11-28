@@ -29,9 +29,9 @@ use intent_store::{EvidenceBlobStore, Store};
 
 use crate::{
     atomic_tracer::{
-        ConfirmedTaskSource, ExecutionCounts, Fixture, GitSourceIdentity, ProviderExecution,
-        QueryObservation, RecordedRun, RetainedAssociation, TaskQueryAssociation, TaskSpec,
-        TracerDriver,
+        ConfirmedTaskSource, DirectoryGuard, ExecutionCounts, FileGuard, Fixture,
+        GitSourceIdentity, Identity, ProviderExecution, QueryObservation, RecordedRun,
+        RetainedAssociation, TaskQueryAssociation, TaskSpec, TracerDriver,
     },
     AgentManager, BusEventSink, Error, EventBus, Services, SettingsRegistry,
 };
@@ -42,6 +42,67 @@ fn invalid(message: impl Into<String>) -> Error {
 
 fn host_error(error: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("Actual Atomic host is unavailable: {error}"))
+}
+
+/// Owned-path identities and run ids retained across the tracer's process restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DriverHandoff {
+    output: Identity,
+    daemon: Identity,
+    database: Identity,
+    workspace_id: WorkspaceId,
+    agent_id: AgentId,
+    binding_id: OperationId,
+}
+
+/// Build the run's Services, agent manager and auto-commit loop over an opened
+/// store and host. Performs no I/O of its own; the host stays inert until used.
+fn compose_runtime(
+    store: Store,
+    data: &Path,
+    host: Arc<HostSupervisor>,
+    registry: Arc<SettingsRegistry>,
+    compose: fn(Services) -> Services,
+    caller: Caller,
+) -> Runtime {
+    let bus = EventBus::new(store.clone());
+    let services = Services::new_with_repository_sources(
+        store.clone(),
+        FileSecretStore::with_path(data.join("repository-secrets.json")),
+        None,
+    )
+    .with_settings_registry(registry)
+    .with_event_bus(bus.clone())
+    .with_workspaces_root(data.join("workspaces"))
+    .with_chief_cwd_root(data.join("chief"))
+    .with_assets_root(data.join("assets"))
+    .with_models_cache_dir(data)
+    .with_provider_profiles_dir(data)
+    .with_script_output_dir(data)
+    .with_atomic_code_client(Arc::new(AtomicCodeClient::new(Arc::clone(&host))));
+    let services = compose(services);
+    let manager = Arc::new(
+        AgentManager::new(
+            services.clone(),
+            Arc::new(BusEventSink::new(bus.clone())),
+            1,
+        )
+        .with_agent_log_root(data.join("agent-logs"))
+        .with_agent_config_root(data.join("agent-configs"))
+        .with_agent_tmp_root(data.join("agent-tmp")),
+    );
+    services.attach_agent_manager(&manager);
+    let auto_commit = services.spawn_auto_commit_loop();
+    Runtime {
+        services,
+        store,
+        manager,
+        bus,
+        host,
+        auto_commit,
+        caller,
+    }
 }
 
 fn original_turn_settled(binding_active: bool, session_active: bool, status: AgentStatus) -> bool {
@@ -224,43 +285,14 @@ impl ServicesTracerDriver {
                 "atomic-tracer isolated scenario",
             )?;
             self.validate_owned_paths(true)?;
-            let bus = EventBus::new(store.clone());
-            let services = Services::new_with_repository_sources(
-                store.clone(),
-                FileSecretStore::with_path(data.join("repository-secrets.json")),
-                None,
-            )
-            .with_settings_registry(registry)
-            .with_event_bus(bus.clone())
-            .with_workspaces_root(data.join("workspaces"))
-            .with_chief_cwd_root(data.join("chief"))
-            .with_assets_root(data.join("assets"))
-            .with_models_cache_dir(&data)
-            .with_provider_profiles_dir(&data)
-            .with_script_output_dir(&data)
-            .with_atomic_code_client(Arc::new(AtomicCodeClient::new(Arc::clone(&host))));
-            let services = compose(services);
-            let manager = Arc::new(
-                AgentManager::new(
-                    services.clone(),
-                    Arc::new(BusEventSink::new(bus.clone())),
-                    1,
-                )
-                .with_agent_log_root(data.join("agent-logs"))
-                .with_agent_config_root(data.join("agent-configs"))
-                .with_agent_tmp_root(data.join("agent-tmp")),
-            );
-            services.attach_agent_manager(&manager);
-            let auto_commit = services.spawn_auto_commit_loop();
-            Ok::<_, Error>(Runtime {
-                services,
+            Ok::<_, Error>(compose_runtime(
                 store,
-                manager,
-                bus,
-                host: Arc::clone(&host),
-                auto_commit,
+                &data,
+                Arc::clone(&host),
+                registry,
+                compose,
                 caller,
-            })
+            ))
         }
         .await;
         let runtime = match setup {
@@ -307,8 +339,15 @@ impl ServicesTracerDriver {
         runtime.auto_commit.abort();
         let _ = runtime.auto_commit.await;
         // Keep the original handles until every shutdown stage has been tried.
-        let manager = runtime.manager.shutdown_with_native_outcome().await;
+        // Same order as the daemon's teardown: the PTY sessions a provider's
+        // ACP `terminal/create` calls opened (they outlive the provider and
+        // retain Services), settings, agent deliveries, the MCP hub the
+        // provider bridge used, then agents and the writer drain.
+        runtime.services.shutdown_pty_sessions().await;
         runtime.services.shutdown_settings().await;
+        runtime.services.shutdown_agent_deliveries().await;
+        runtime.services.mcp_hub().shutdown().await;
+        let manager = runtime.manager.shutdown_with_native_outcome().await;
         runtime.services.shutdown_store_writers().await;
         let bus = runtime.bus.shutdown().await;
         let host = runtime.host.shutdown().await.map_err(host_error);
@@ -574,7 +613,7 @@ impl TracerDriver for ServicesTracerDriver {
                 runtime.services.mark_as_task(
                     workspace.clone(),
                     note.clone(),
-                    "todo".into(),
+                    "not_started".into(),
                     task.criteria.clone(),
                     None,
                     None,
@@ -797,11 +836,46 @@ impl TracerDriver for ServicesTracerDriver {
         })
     }
 
-    fn restart(&mut self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            self.close_runtime().await?;
-            self.open_runtime(true).await
-        })
+    fn stop(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.close_runtime())
+    }
+
+    fn reopen(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.open_runtime(true))
+    }
+
+    fn handoff(&self) -> Result<serde_json::Value> {
+        let missing = || invalid("the first generation retained no complete run identity");
+        let handoff = DriverHandoff {
+            output: self.output.as_ref().ok_or_else(missing)?.identity(),
+            daemon: self.daemon.as_ref().ok_or_else(missing)?.identity(),
+            database: self.database.as_ref().ok_or_else(missing)?.identity(),
+            workspace_id: self.workspace_id.clone().ok_or_else(missing)?,
+            agent_id: self.agent_id.clone().ok_or_else(missing)?,
+            binding_id: self.binding_id.clone().ok_or_else(missing)?,
+        };
+        serde_json::to_value(handoff)
+            .map_err(|error| Error::Internal(format!("encode tracer driver handoff: {error}")))
+    }
+
+    fn resume(&mut self, handoff: serde_json::Value) -> Result<()> {
+        if self.output.is_some() || self.runtime.is_some() {
+            return Err(invalid("only a fresh driver can resume a retained run"));
+        }
+        let handoff: DriverHandoff = serde_json::from_value(handoff)
+            .map_err(|error| Error::Internal(format!("decode tracer driver handoff: {error}")))?;
+        let directory = &self.config.directory;
+        let output = DirectoryGuard::open_pinned(directory, handoff.output)?;
+        let daemon = DirectoryGuard::open_pinned(&directory.join("daemon"), handoff.daemon)?;
+        let database =
+            FileGuard::open_pinned(&directory.join("daemon/intentd.db"), handoff.database)?;
+        self.output = Some(Arc::new(output));
+        self.daemon = Some(Arc::new(daemon));
+        self.database = Some(database);
+        self.workspace_id = Some(handoff.workspace_id);
+        self.agent_id = Some(handoff.agent_id);
+        self.binding_id = Some(handoff.binding_id);
+        Ok(())
     }
 
     fn retained_run<'a>(
