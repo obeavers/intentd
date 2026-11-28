@@ -2900,6 +2900,21 @@ async fn task_methods(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        "task.workEvidence" => {
+            let ws = require_ws_note(params)?;
+            let note_id = require_note_id(params)?;
+            let query = params
+                .get("query")
+                .ok_or_else(|| invalid_params("Missing required parameter: query"))?;
+            let query = serde_json::from_value(query.clone()).map_err(|error| {
+                invalid_params(format!("Invalid task work evidence query: {error}"))
+            })?;
+            let result = api
+                .task_work_evidence(ws, note_id, query)
+                .await
+                .map_err(domain_to_rpc)?;
+            to_result_value(&result)
+        }
         "task.setRelations" => {
             let ws = require_ws_note(params)?;
             let note_id = require_note_id(params)?;

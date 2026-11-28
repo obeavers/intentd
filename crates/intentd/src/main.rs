@@ -2508,6 +2508,7 @@ async fn cmd_serve_owned(
     // Composition root: register the feature crates on the core services.
     let services = intent_app::compose(Services::new(store))
         .with_assets_root(assets_root)
+        .with_evidence_blob_root(config.data_dir.join("evidence-blobs"))
         .with_chief_cwd_root(chief_cwd_root.clone())
         // Persist the per-provider models.list cache in the data dir (§5.30).
         .with_models_cache_dir(&config.data_dir.clone())

@@ -146,6 +146,7 @@ pub mod host_exec_stream;
 mod installed_cli;
 mod knowledge_ops;
 mod pending_delete_sweep;
+mod task_work_evidence;
 mod vcs_binding;
 mod vcs_ops;
 mod work_planning;
@@ -608,6 +609,7 @@ pub struct Services {
     /// `None` until configured by the composition root; `note.readAsset` errors
     /// when unset.
     assets_root: Option<PathBuf>,
+    evidence_blob_root: Option<PathBuf>,
     /// The Assistant (`__chief__`) workspace's filesystem root for `file.*`
     /// (`<data_dir>/chief-cwd`, the same directory chief provider children
     /// spawn in). `None` until configured by the composition root; the chief
@@ -1815,6 +1817,7 @@ impl Services {
             atomic_code_client: None,
             original_record_handoffs: auto_commit::recording::OriginalRecordHandoffs::default(),
             assets_root: None,
+            evidence_blob_root: None,
             chief_cwd_root: None,
             event_subscriptions: Arc::new(Mutex::new(HashMap::new())),
             event_bus: None,
@@ -26408,6 +26411,18 @@ impl WorkspaceApi for Services {
                 input.work_definition,
             )
             .await
+        })
+    }
+
+    fn task_work_evidence(
+        &self,
+        workspace_id: WorkspaceId,
+        note_id: NoteId,
+        query: intent_core::task_work_evidence::TaskWorkEvidenceQuery,
+    ) -> BoxFuture<'_, Result<intent_core::task_work_evidence::TaskWorkEvidenceResult>> {
+        Box::pin(async move {
+            self.read_task_work_evidence(&workspace_id, &note_id, &query)
+                .await
         })
     }
 

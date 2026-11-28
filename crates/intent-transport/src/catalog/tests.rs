@@ -1050,6 +1050,7 @@ const NON_USER_ORIGIN_METHODS: &[&str] = &[
     "task.update",
     "task.updateNoteStatus",
     "task.updateStatus",
+    "task.workEvidence",
     "terminal.create",
     "terminal.getBuffer",
     "terminal.kill",

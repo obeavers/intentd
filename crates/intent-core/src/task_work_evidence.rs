@@ -4,7 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::vcs::{ContentDigest, NativeChangeRef, OperationId, RepositoryId, VcsKind};
+use crate::vcs::{
+    ContentDigest, GitCommitId, GitTreeId, NativeChangeRef, OperationId, RepositoryId, VcsKind,
+};
 use crate::work_evidence::planning::TaskWorkPurpose;
 use crate::work_evidence::{NativeBindingState, TaskRevisionRef};
 use crate::work_explanation::WorkContributionProvenance;
@@ -218,6 +220,62 @@ pub struct TaskEvidenceReadBasis {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskEvidenceDerivedQuery {
+    pub authority: TaskEvidenceDerivedAuthority,
+    pub provenance: crate::knowledge::KnowledgeProvenance,
+    pub native_task_linkage: bool,
+    pub source: TaskEvidenceDerivedSource,
+    pub derived_generation: String,
+    pub index_epoch: u64,
+    pub query_version: u32,
+    pub ontology_version: String,
+    pub coverage_complete: bool,
+    pub truncated: bool,
+    pub hits: Vec<TaskEvidenceDerivedHit>,
+    pub test_observation: TaskEvidenceTestObservation,
+    pub association: TaskEvidenceAssociation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskEvidenceDerivedAuthority {
+    #[serde(rename = "intent-composed-evidence")]
+    IntentComposedEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskEvidenceDerivedSource {
+    pub commit: GitCommitId,
+    pub tree: GitTreeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskEvidenceDerivedHit {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskEvidenceTestObservation {
+    pub command: Vec<String>,
+    pub exit_code: i32,
+    pub log_digest: ContentDigest,
+    pub fixed_test_digest: ContentDigest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskEvidenceAssociation {
+    pub digest: ContentDigest,
+    pub length: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -247,5 +305,11 @@ pub enum TaskWorkEvidenceResult {
         reviews: TaskEvidenceUnavailable,
         settlement: TaskEvidenceUnavailable,
         read_basis: TaskEvidenceReadBasis,
+        #[serde(
+            rename = "derivedQuery",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        derived_query: Option<Box<TaskEvidenceDerivedQuery>>,
     },
 }

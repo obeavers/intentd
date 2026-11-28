@@ -426,6 +426,7 @@ task.unsubscribe
 task.update
 task.updateNoteStatus
 task.updateStatus
+task.workEvidence
 terminal.create
 terminal.getBuffer
 terminal.kill

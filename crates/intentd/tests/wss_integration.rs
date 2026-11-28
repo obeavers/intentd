@@ -51,6 +51,8 @@ mod skills;
 mod startup;
 #[path = "wss_integration/task_list_latency.rs"]
 mod task_list_latency;
+#[path = "wss_integration/task_work_evidence.rs"]
+mod task_work_evidence;
 #[cfg(unix)]
 #[path = "wss_integration/terminal_replay.rs"]
 mod terminal_replay;

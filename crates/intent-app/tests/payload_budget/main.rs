@@ -29,6 +29,7 @@ mod params_scan;
 mod proxies;
 mod rows;
 mod seed;
+mod task_work_evidence;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -433,14 +434,11 @@ fn check_proof(proof: &Proof, result: &Value) -> Result<(), String> {
 }
 
 fn set_path(params: &mut Value, path: &str, value: Value) {
-    let mut parts = path.split('/');
-    let head = parts.next().expect("param path");
-    match parts.next() {
-        Some(inner) => {
-            params[head][inner] = value;
-        }
-        None => params[head] = value,
+    let mut at = params;
+    for part in path.split('/') {
+        at = &mut at[part];
     }
+    *at = value;
 }
 
 /// Send one variant (following a cursor first when it is a next-page

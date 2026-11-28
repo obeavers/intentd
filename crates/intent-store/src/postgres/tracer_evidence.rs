@@ -1,5 +1,8 @@
 //! Tenant-scoped transaction adapter for T1 retained task/source evidence.
 use super::{PgStore, WriteTx};
+use crate::tracer_evidence::task_work_evidence::{
+    LedgerPage, PageOwner, PublicRecord, RECORD_BYTES,
+};
 use crate::tracer_evidence::{database, AgentState, EvidenceTx, SourceNote};
 use crate::NoteWriteLock;
 use intent_core::{AgentId, AgentSession, Note, NoteId, Result, WorkspaceId};
@@ -52,6 +55,38 @@ impl<'a> PgEvidenceTx<'a> {
     }
 }
 impl EvidenceTx for PgEvidenceTx<'_> {
+    async fn public_record(
+        &mut self,
+        kind: &str,
+        key: &str,
+        max_bytes: i64,
+    ) -> Result<Option<PublicRecord>> {
+        let tenant = self.store.tenant().to_owned();
+        sqlx::query_as("SELECT record_sequence,record_key,created_at,CASE WHEN octet_length(payload_json)<=$1 THEN payload_json END AS public_payload FROM work_t1_evidence WHERE tenant_id=$2 AND record_kind=$3 AND record_key=$4")
+            .bind(max_bytes).bind(tenant).bind(kind).bind(key).fetch_optional(self.conn()).await.map_err(database)
+    }
+    async fn public_page(&mut self, page: LedgerPage<'_>) -> Result<Vec<PublicRecord>> {
+        let tenant = self.store.tenant().to_owned();
+        let (sql, owner) = match page.owner {
+            PageOwner::Note(note) => ("SELECT record_sequence,record_key,created_at,CASE WHEN octet_length(payload_json)<=$1 THEN payload_json END AS public_payload FROM work_t1_evidence WHERE tenant_id=$2 AND record_kind='confirmed-plan' AND payload_json::jsonb->'reference'->>'workspaceId'=$3 AND payload_json::jsonb->'reference'->>'noteId'=$4 AND record_sequence>=$5 ORDER BY record_sequence LIMIT $6", note.as_str()),
+            PageOwner::Binding(binding) => ("SELECT record_sequence,record_key,created_at,CASE WHEN octet_length((payload_json::jsonb #- '{recording,files}' #- '{recording,indexRefreshError}')::text)<=$1 THEN jsonb_set(payload_json::jsonb #- '{recording,indexRefreshError}','{recording,files}','[]')::text END AS public_payload FROM work_t1_evidence WHERE tenant_id=$2 AND record_kind='contribution' AND workspace_id=$3 AND owner_id=$4 AND record_sequence>=$5 ORDER BY record_sequence LIMIT $6", binding.as_str()),
+        };
+        sqlx::query_as(sql)
+            .bind(RECORD_BYTES)
+            .bind(tenant)
+            .bind(page.workspace.as_str())
+            .bind(owner)
+            .bind(page.start)
+            .bind(page.limit)
+            .fetch_all(self.conn())
+            .await
+            .map_err(database)
+    }
+    async fn event_watermark(&mut self) -> Result<i64> {
+        let tenant = self.store.tenant().to_owned();
+        sqlx::query_scalar("SELECT COALESCE(MAX(record_sequence),0) FROM work_t1_evidence WHERE tenant_id=$1 AND record_kind='event' AND owner_id IS NULL AND workspace_id IS NULL")
+            .bind(tenant).fetch_one(self.conn()).await.map_err(database)
+    }
     async fn admission_count(
         &mut self,
         workspace: &WorkspaceId,

@@ -347,6 +347,7 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
     let agent = c.agent.as_str();
     let note = c.note.as_str();
     let s = c.seeded;
+    let evidence_ws = crate::task_work_evidence::WORKSPACE;
     let w = json!({ "workspaceId": ws });
     let wa = json!({ "workspaceId": ws, "agentId": agent });
     let wn = json!({ "workspaceId": ws, "noteId": note });
@@ -1947,6 +1948,18 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
         row(
             "task.listAgentLinks",
             vec![v("default", w.clone(), Items("/links", 50))],
+        ),
+        row(
+            "task.workEvidence",
+            vec![
+                v("runs-default", json!({"workspaceId":evidence_ws,"noteId":s.evidence_note,"query":{"kind":"runs"}}), Items("/runs", 20)),
+                v("runs-limit", json!({"workspaceId":evidence_ws,"noteId":s.evidence_note,"query":{"kind":"runs","limit":20}}), Items("/runs", 20)),
+                next("runs-next", json!({"workspaceId":evidence_ws,"noteId":s.evidence_note,"query":{"kind":"runs","limit":20}}),
+                    "/next", "query/after", Items("/runs", 20)),
+                v("run-default", json!({"workspaceId":evidence_ws,"noteId":s.evidence_note,"query":{"kind":"run","agentId":s.evidence_agent}}), Items("/contributions", 20)),
+                next("run-next", json!({"workspaceId":evidence_ws,"noteId":s.evidence_note,"query":{"kind":"run","agentId":s.evidence_agent,"page":{"limit":20}}}),
+                    "/next/contributions", "query/page/after/contributions", Items("/contributions", 20)),
+            ],
         ),
         row(
             "terminal.getBuffer",

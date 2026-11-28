@@ -193,6 +193,9 @@ pub(crate) fn with_runtime_capabilities(
             if daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator {
                 capabilities["workspaceHomes"] = json!(1);
             }
+            if daemon_mode != intent_core::settings_file::DaemonMode::Node {
+                capabilities["taskEvidenceRead"] = json!(1);
+            }
         }
         value.to_string()
     })

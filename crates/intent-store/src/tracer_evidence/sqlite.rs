@@ -2,6 +2,7 @@
 use intent_core::{AgentId, AgentSession, Note, NoteId, Result, WorkspaceId};
 use sqlx::{Row, SqliteConnection};
 
+use super::task_work_evidence::{LedgerPage, PageOwner, PublicRecord, RECORD_BYTES};
 use super::{database, AgentState, EvidenceTx, SourceNote};
 use crate::{note_write_connection::NoteWriteConnection, NoteWriteLock, SqliteStore};
 
@@ -47,6 +48,34 @@ impl<'a> SqliteEvidenceTx<'a> {
 }
 
 impl EvidenceTx for SqliteEvidenceTx<'_> {
+    async fn public_record(
+        &mut self,
+        kind: &str,
+        key: &str,
+        max_bytes: i64,
+    ) -> Result<Option<PublicRecord>> {
+        sqlx::query_as("SELECT record_sequence,record_key,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END AS public_payload FROM work_t1_evidence WHERE record_kind=? AND record_key=?")
+            .bind(max_bytes).bind(kind).bind(key).fetch_optional(self.conn()).await.map_err(database)
+    }
+    async fn public_page(&mut self, page: LedgerPage<'_>) -> Result<Vec<PublicRecord>> {
+        let (sql, owner) = match page.owner {
+            PageOwner::Note(note) => ("SELECT record_sequence,record_key,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END AS public_payload FROM work_t1_evidence INDEXED BY work_t1_evidence_confirmed_task WHERE record_kind='confirmed-plan' AND json_extract(payload_json,'$.reference.workspaceId')=? AND json_extract(payload_json,'$.reference.noteId')=? AND record_sequence>=? ORDER BY record_sequence LIMIT ?", note.as_str()),
+            PageOwner::Binding(binding) => ("SELECT record_sequence,record_key,created_at,CASE WHEN length(CAST(json_remove(payload_json,'$.recording.files','$.recording.indexRefreshError') AS BLOB))<=? THEN json_set(json_remove(payload_json,'$.recording.indexRefreshError'),'$.recording.files',json('[]')) END AS public_payload FROM work_t1_evidence WHERE record_kind='contribution' AND workspace_id=? AND owner_id=? AND record_sequence>=? ORDER BY record_sequence LIMIT ?", binding.as_str()),
+        };
+        sqlx::query_as(sql)
+            .bind(RECORD_BYTES)
+            .bind(page.workspace.as_str())
+            .bind(owner)
+            .bind(page.start)
+            .bind(page.limit)
+            .fetch_all(self.conn())
+            .await
+            .map_err(database)
+    }
+    async fn event_watermark(&mut self) -> Result<i64> {
+        sqlx::query_scalar("SELECT COALESCE(MAX(record_sequence),0) FROM work_t1_evidence WHERE record_kind='event' AND owner_id IS NULL AND workspace_id IS NULL")
+            .fetch_one(self.conn()).await.map_err(database)
+    }
     async fn admission_count(
         &mut self,
         workspace: &WorkspaceId,

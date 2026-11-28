@@ -25,4 +25,4 @@ pub use fixture::{Fixture, TaskSpec, FIXED_TEST_PATH, SOURCE_PATH};
 pub use report::{PhaseObservation, TracerOutcome, TracerReport};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

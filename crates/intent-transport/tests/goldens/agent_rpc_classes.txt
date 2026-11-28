@@ -434,6 +434,7 @@ mutating task.unlinkAgent
 mutating task.update
 mutating task.updateNoteStatus
 mutating task.updateStatus
+read task.workEvidence
 mutating terminal.create
 read terminal.getBuffer
 mutating terminal.kill

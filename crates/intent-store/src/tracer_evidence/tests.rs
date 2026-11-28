@@ -1,16 +1,16 @@
 use super::*;
 use intent_core::vcs::{GitCommitId, GitTreeId};
 
-const AT: &str = "2026-11-18T23:00:00Z";
-struct Fixture {
+pub(super) const AT: &str = "2026-11-18T23:00:00Z";
+pub(super) struct Fixture {
     directory: tempfile::TempDir,
-    store: Store,
-    workspace: WorkspaceId,
-    note: NoteId,
-    revision: TaskRevisionRef,
+    pub(super) store: Store,
+    pub(super) workspace: WorkspaceId,
+    pub(super) note: NoteId,
+    pub(super) revision: TaskRevisionRef,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(&directory.path().join("store.db"))
         .await
@@ -48,7 +48,7 @@ fn session(f: &Fixture, id: &str) -> AgentSession {
         ..AgentSession::default()
     }
 }
-async fn insert(f: &Fixture, id: &str) -> AgentSession {
+pub(super) async fn insert(f: &Fixture, id: &str) -> AgentSession {
     let s = session(f, id);
     f.store
         .insert_agent_session_for_confirmed_plan(&s, false, false, &f.revision)
@@ -56,7 +56,7 @@ async fn insert(f: &Fixture, id: &str) -> AgentSession {
         .unwrap();
     s
 }
-async fn admit(f: &Fixture, s: &AgentSession, attempt: &str) -> WorkBinding {
+pub(super) async fn admit(f: &Fixture, s: &AgentSession, attempt: &str) -> WorkBinding {
     let fence = f
         .store
         .read_work_turn_fence(&f.workspace, &s.id)

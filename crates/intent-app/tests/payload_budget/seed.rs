@@ -53,6 +53,8 @@ pub struct Seeded {
     pub mid_asset: String,
     /// Asset URL of a note asset far over the object read cap.
     pub large_asset: String,
+    pub evidence_note: String,
+    pub evidence_agent: String,
 }
 
 /// Committed text file far over the object read cap (`file.read`,
@@ -373,6 +375,7 @@ pub async fn store(state: &LargeState) -> Seeded {
 
     seed_git(&state.worktree, &mut seeded);
     seed_plugins(&state.worktree);
+    (seeded.evidence_note, seeded.evidence_agent) = crate::task_work_evidence::seed(state).await;
 
     // Registered git roots (sibling checkouts of the workspace). Root 0 is a
     // clone of the big repository carrying the same dirty working tree, so

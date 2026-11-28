@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 use crate::{EvidenceBlob, NoteWriteLock, Store};
 
 mod sqlite;
+#[path = "task_work_evidence.rs"]
+pub(crate) mod task_work_evidence;
 #[cfg(test)]
 mod tests;
 
@@ -71,6 +73,10 @@ fn digest(bytes: &[u8]) -> ContentDigest {
 }
 fn key(value: &impl Serialize) -> Result<String> {
     Ok(digest(encode(value)?.as_bytes()).0)
+}
+
+fn blob_reference_key(owner_kind: &str, owner_id: &str, slot: &str) -> Result<String> {
+    key(&(owner_kind, owner_id, slot))
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +127,17 @@ struct Repository {
 // Concrete backend adapters own cancellation-safe transactions. SQL never
 // leaves the Store layer, and caller-supplied JSON cannot invoke this trait.
 pub(crate) trait EvidenceTx: Send {
+    fn public_record(
+        &mut self,
+        kind: &str,
+        key: &str,
+        max_bytes: i64,
+    ) -> impl std::future::Future<Output = Result<Option<task_work_evidence::PublicRecord>>> + Send;
+    fn public_page(
+        &mut self,
+        page: task_work_evidence::LedgerPage<'_>,
+    ) -> impl std::future::Future<Output = Result<Vec<task_work_evidence::PublicRecord>>> + Send;
+    fn event_watermark(&mut self) -> impl std::future::Future<Output = Result<i64>> + Send;
     fn object(
         &mut self,
         kind: &str,
@@ -757,7 +774,9 @@ macro_rules! with_tx {
     ($store:expr, $write:expr, $tx:ident => $body:expr) => {{
         match &$store.backend {
             crate::Backend::Sqlite(backend) => {
-                let mut $tx = sqlite::SqliteEvidenceTx::begin(backend, $write).await?;
+                let mut $tx =
+                    $crate::tracer_evidence::sqlite::SqliteEvidenceTx::begin(backend, $write)
+                        .await?;
                 let result = async { $body }.await;
                 $tx.finish(result).await
             }
@@ -771,6 +790,7 @@ macro_rules! with_tx {
         }
     }};
 }
+use with_tx;
 
 impl Store {
     /// Resolve a stable owned Git root. This is persistence, not authority.
@@ -1056,7 +1076,7 @@ impl Store {
         }
         with_tx!(self, true, tx => {
             immutable(&mut tx, "blob-inventory", object.digest.as_str(), object).await?;
-            immutable(&mut tx, "blob-reference", &key(&(owner_kind, owner_id, slot))?, object).await?;
+            immutable(&mut tx, "blob-reference", &blob_reference_key(owner_kind, owner_id, slot)?, object).await?;
             Ok(())
         })
     }
@@ -1069,7 +1089,7 @@ impl Store {
         owner_id: &str,
         slot: &str,
     ) -> Result<Option<EvidenceBlob>> {
-        with_tx!(self, false, tx => retained(&mut tx, "blob-reference", &key(&(owner_kind, owner_id, slot))?).await)
+        with_tx!(self, false, tx => retained(&mut tx, "blob-reference", &blob_reference_key(owner_kind, owner_id, slot)?).await)
     }
     /// Retain an actual Git primitive observation under its original governance.
     /// # Errors

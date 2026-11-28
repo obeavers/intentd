@@ -444,6 +444,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "task.getMyTask",
     "task.list",
     "task.listAgentLinks",
+    "task.workEvidence",
     "terminal.getBuffer",
     "terminal.list",
     "terminal.readOutput",

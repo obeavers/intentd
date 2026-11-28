@@ -37,11 +37,6 @@ fn association() -> TaskQueryAssociation {
         locator: "/disposable/fixture".into(),
         epoch: 4,
     };
-    let source = GitSourceIdentity {
-        root: root.clone(),
-        commit: GitCommitId::from_string("a".repeat(40)),
-        tree: GitTreeId::from_string("b".repeat(40)),
-    };
     let reference = TaskRevisionRef {
         workspace_id: workspace_id.clone(),
         note_id: note_id.clone(),
@@ -76,6 +71,18 @@ fn association() -> TaskQueryAssociation {
         active: false,
         created_at: "2026-11-18T12:00:00Z".into(),
     };
+    association_for_binding(binding)
+}
+
+pub(crate) fn association_for_binding(binding: WorkBinding) -> TaskQueryAssociation {
+    let root = binding.admission.root.as_ref().unwrap().clone();
+    let repository_id = root.repository_id.clone();
+    let reference = binding.task_revision.clone();
+    let source = GitSourceIdentity {
+        root,
+        commit: GitCommitId::from_string("a".repeat(40)),
+        tree: GitTreeId::from_string("b".repeat(40)),
+    };
     let expected_task = super::TaskSpec::default();
     let run = RecordedRun {
         task: ConfirmedTaskSource {
@@ -99,8 +106,8 @@ fn association() -> TaskQueryAssociation {
     let preparation = DerivedReceipt {
         index: DerivedRef {
             repository_id: repository_id.as_str().into(),
-            root_id: "root".into(),
-            root_epoch: 4,
+            root_id: source.root.root_id.clone(),
+            root_epoch: source.root.epoch,
             generation: "durable-generation".into(),
         },
         index_epoch: 17,
@@ -119,8 +126,8 @@ fn association() -> TaskQueryAssociation {
     };
     let read_basis = QueryReadBasis {
         repository_id: repository_id.clone(),
-        root_id: "root".into(),
-        root_epoch: 4,
+        root_id: source.root.root_id.clone(),
+        root_epoch: source.root.epoch,
         source_state: source.state(),
         derived_state: Some(NativeStateRef::Atomic {
             repository_id,

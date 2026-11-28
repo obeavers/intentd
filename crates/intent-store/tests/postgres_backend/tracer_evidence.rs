@@ -1,5 +1,8 @@
 //! Original task/admission/evidence parity, with colliding ids in two tenants.
 use crate::harness::parity_test;
+use intent_core::task_work_evidence::{
+    TaskEvidenceSource, TaskWorkEvidenceQuery, TaskWorkEvidenceResult,
+};
 use intent_core::vcs::ContentDigest;
 use intent_core::work_evidence::NewEvidenceOutboxEvent;
 use intent_core::{
@@ -126,6 +129,57 @@ async fn exercise(store: &Store, tenant: &str) {
             .unwrap()
             .title,
         note.title
+    );
+
+    let (index, association) = store
+        .task_work_evidence(
+            &workspace,
+            &note.id,
+            &TaskWorkEvidenceQuery::Runs {
+                after: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    let TaskWorkEvidenceResult::Runs {
+        runs,
+        read_basis,
+        next: None,
+        ..
+    } = index
+    else {
+        panic!("expected exactly one tenant-local confirmed run");
+    };
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].task_revision, source.reference);
+    assert_eq!(read_basis.source_event_watermark, first.sequence);
+    assert!(association.is_none());
+    let (detail, association) = store
+        .task_work_evidence(
+            &workspace,
+            &note.id,
+            &TaskWorkEvidenceQuery::Run {
+                agent_id: session.id,
+                page: None,
+            },
+        )
+        .await
+        .unwrap();
+    let TaskWorkEvidenceResult::Run {
+        source, binding, ..
+    } = detail
+    else {
+        panic!("expected the tenant-local retained run detail");
+    };
+    assert!(
+        matches!(*source, TaskEvidenceSource::Available { title_preview, .. } if title_preview == note.title)
+    );
+    assert_eq!(binding.binding_id.as_str(), "same-attempt");
+    assert!(!binding.admission_active);
+    assert!(
+        association.is_none(),
+        "blob from a different owner slot must not attach"
     );
 }
 

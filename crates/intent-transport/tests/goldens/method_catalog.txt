@@ -446,6 +446,7 @@ router task.unlinkAgent
 router task.update
 router task.updateNoteStatus
 router task.updateStatus
+router task.workEvidence
 router terminal.create
 router terminal.getBuffer
 router terminal.kill
