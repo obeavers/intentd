@@ -2517,6 +2517,89 @@ async fn structured_notices_do_not_count_as_output_or_block_silent_redrive() {
     );
 }
 
+/// Plan D3 / monorepo#939: a provider-native edit (codex `apply_patch`)
+/// reported only through ACP `diff` content is attributed to the agent when
+/// its call completes, so the attribution-filtered agent commit includes it;
+/// a failed edit call's paths stay unattributed.
+#[intent_test_macros::daemon_test]
+async fn completed_acp_edit_diffs_are_attributed_and_failed_ones_are_not() {
+    let repo_guard = crate::tests::test_tempdir("intentd-acp-edit-");
+    let dir = repo_guard.path().to_path_buf();
+    let git = git2::Repository::init(&dir).unwrap();
+    let mut cfg = git.config().unwrap();
+    cfg.set_str("user.name", "Test").unwrap();
+    cfg.set_str("user.email", "test@example.com").unwrap();
+    for file in ["fees.js", "other.js"] {
+        std::fs::write(dir.join(file), "floor\n").unwrap();
+    }
+    let mut index = git.index().unwrap();
+    index
+        .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = git.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    git.commit(Some("HEAD"), &sig, &sig, "seed", &tree, &[])
+        .unwrap();
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let services =
+        Services::new_isolated(store.clone()).with_event_bus(EventBus::new(store.clone()));
+    let workspace_id = WorkspaceId::from("ws-edit");
+    let agent_id = AgentId::from("agent-edit");
+    let mut ws = workspace(&workspace_id);
+    ws.worktree_path = Some(dir.to_string_lossy().into_owned());
+    store.insert_workspace(&ws).await.unwrap();
+    store
+        .insert_agent_session(&new_session(&agent_id, &workspace_id))
+        .await
+        .unwrap();
+
+    // The provider writes both files itself, then reports each edit.
+    std::fs::write(dir.join("fees.js"), "round\n").unwrap();
+    std::fs::write(dir.join("other.js"), "round\n").unwrap();
+    let mut transcript = super::Transcript::new("edit-turn".into());
+    for (call, file, outcome) in [("p1", "fees.js", "completed"), ("p2", "other.js", "failed")] {
+        let path = dir.join(file).to_string_lossy().into_owned();
+        for update in [
+            json!({ "sessionUpdate": "tool_call", "toolCallId": call, "title": "Editing files",
+                    "kind": "edit", "status": "in_progress",
+                    "content": [{ "type": "diff", "path": path, "oldText": "floor\n", "newText": "round\n" }] }),
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": call, "status": outcome }),
+        ] {
+            services
+                .route_notification(
+                    &tool_call_notification(&update),
+                    &agent_id,
+                    &workspace_id,
+                    &mut transcript,
+                )
+                .await;
+        }
+    }
+
+    let rows = store.list_tracked_changes(&workspace_id).await.unwrap();
+    let attributed: Vec<_> = rows
+        .iter()
+        .map(|r| (r.path.as_str(), r.agent_id.as_deref()))
+        .collect();
+    assert_eq!(attributed, [("fees.js", Some("agent-edit"))]);
+    let commit = services
+        .git_agent_commit(
+            workspace_id,
+            "agent edit".to_string(),
+            Some(agent_id),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit.files, vec!["fees.js".to_string()]);
+}
+
 /// A binding can successfully create a proposal before its enclosing JS
 /// fails. Preserve registered cards on failure, but never trust an error's
 /// echoed proposal payload to create a new actionable card.

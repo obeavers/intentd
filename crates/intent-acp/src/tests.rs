@@ -2471,6 +2471,36 @@ mod session_tests {
         );
     }
 
+    /// Plan D3: an edit call's ACP `diff` content carries its changed paths
+    /// (codex `apply_patch` sends one diff per hunk on the start frame); the
+    /// content-less terminal update carries none.
+    #[test]
+    fn maps_edit_diff_content_to_edited_paths() {
+        let start: SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "p1", "title": "Editing files",
+            "kind": "edit", "status": "in_progress",
+            "content": [
+                { "type": "diff", "path": "/w/src/fees.js", "oldText": "a", "newText": "b" },
+                { "type": "diff", "path": "/w/src/fees.js", "oldText": "c", "newText": "d" },
+                { "type": "content", "content": { "type": "text", "text": "note" } }
+            ]
+        }))
+        .unwrap();
+        let MappedUpdate::ToolCall(tc) = session::map_session_update(&start).unwrap() else {
+            panic!("expected tool call");
+        };
+        assert_eq!(tc.edited_paths, ["/w/src/fees.js", "/w/src/fees.js"]);
+
+        let done: SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "p1", "status": "completed"
+        }))
+        .unwrap();
+        let MappedUpdate::ToolCall(tc) = session::map_session_update(&done).unwrap() else {
+            panic!("expected tool call");
+        };
+        assert!(tc.edited_paths.is_empty());
+    }
+
     #[test]
     fn maps_opencode_tool_calls_with_names_and_kinds() {
         // Full mapping for the captured opencode frames: real tool names AND
@@ -16781,6 +16811,7 @@ mod cursor_tool_mapping {
             output: None,
             status: "started",
             keeps_status: false,
+            edited_paths: Vec::new(),
         };
         session::apply_cursor_tool_names(&mut call);
         assert_eq!(call.tool_name, "workspace_api");

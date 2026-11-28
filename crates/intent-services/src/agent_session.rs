@@ -483,6 +483,10 @@ struct Transcript {
     /// whose arguments happen to be `{ code, summary }` keeps its own name
     /// and must never claim a `workspace_api` batch (intent-hq/intent#4491).
     identified_tool_calls: HashSet<String>,
+    /// `toolCallId` → paths its ACP `diff` content reported, held until the
+    /// call ends: attributed to the agent when it completes, dropped when it
+    /// fails (providers send the diff on the start frame, not the terminal one).
+    edited_paths: HashMap<String, Vec<String>>,
     /// Resolution context for the Markdown image dimension probe (§7.1 text
     /// block `media` sidecar); `None` disables probing (unit drivers).
     probe: Option<ProbeContext>,
@@ -538,6 +542,7 @@ impl Transcript {
             usage_cost: None,
             open_tool_calls: HashSet::new(),
             identified_tool_calls: HashSet::new(),
+            edited_paths: HashMap::new(),
             probe: None,
             probe_cache: HashMap::new(),
             pending_media: BTreeMap::new(),
@@ -6682,6 +6687,44 @@ impl Services {
                 let Some(recorded) = transcript.record_tool(&tc, registered.clone()) else {
                     return true;
                 };
+                // Plan D3: a provider-native edit (codex `apply_patch`) never
+                // calls `fs/write_text_file`, so its ACP `diff` paths are its
+                // only attribution. Record them when the call completes —
+                // before the turn ends — so idle auto-commit's
+                // attribution-filtered commit set includes them (monorepo#939).
+                if !tc.edited_paths.is_empty() {
+                    transcript
+                        .edited_paths
+                        .entry(tc.tool_call_id.clone())
+                        .or_default()
+                        .extend(tc.edited_paths.iter().cloned());
+                }
+                if matches!(tc.status, "completed" | "error") {
+                    if let Some(mut paths) = transcript.edited_paths.remove(&tc.tool_call_id) {
+                        if tc.status == "completed" {
+                            paths.sort();
+                            paths.dedup();
+                            let root = crate::file_ops::resolve_root(
+                                &self.store,
+                                workspace_id,
+                                Some(agent_id),
+                                self.chief_cwd_root.as_deref(),
+                            )
+                            .await;
+                            for path in &paths {
+                                crate::record_agent_file_mutation(
+                                    &self.store,
+                                    workspace_id,
+                                    agent_id,
+                                    &root,
+                                    path,
+                                    "modified",
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
                 let block_index = recorded.use_index;
                 // On a known toolCallId the transcript block is the
                 // authoritative MERGED state — publish its name/title/kind/

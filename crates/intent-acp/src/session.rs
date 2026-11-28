@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::v1::{
     CancelNotification, LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse,
-    SessionId, SessionNotification, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
+    SessionId, SessionNotification, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
 };
 use serde_json::Value;
 
@@ -553,6 +554,11 @@ pub struct MappedToolCall {
     /// tool keeps the status it already has: the marker must never reopen a
     /// completed or failed tool as `started`.
     pub keeps_status: bool,
+    /// Paths the call's ACP `diff` content reports changing, as sent (absolute
+    /// or session-relative). A provider-native edit (codex `apply_patch`)
+    /// writes the file itself instead of calling `fs/write_text_file`, so this
+    /// is the only provenance the client receives for it (plan D3).
+    pub edited_paths: Vec<String>,
 }
 
 /// Map a `session/update` to a [`MappedUpdate`], or `None` when the variant has
@@ -869,6 +875,7 @@ fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
         output: tool_call.raw_output.clone(),
         status: tool_status_word(tool_call.status),
         keeps_status: false,
+        edited_paths: diff_paths(&tool_call.content),
         tool_name,
         name_authoritative,
         title,
@@ -893,10 +900,26 @@ fn map_tool_call_update(update: &ToolCallUpdate) -> MappedToolCall {
         tool_call_id: update.tool_call_id.0.to_string(),
         input,
         output: fields.raw_output.clone(),
+        edited_paths: fields
+            .content
+            .as_deref()
+            .map(diff_paths)
+            .unwrap_or_default(),
         tool_name,
         name_authoritative,
         title,
     }
+}
+
+/// The paths of a tool call's ACP `diff` content items, in order.
+fn diff_paths(content: &[ToolCallContent]) -> Vec<String> {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolCallContent::Diff(diff) => Some(diff.path.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Derive the "real" tool name from a human-readable ACP `title` and, when the
